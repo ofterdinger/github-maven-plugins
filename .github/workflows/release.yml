@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-version:
+        description: Optional override; defaults to the POM version without -SNAPSHOT
+        required: false
+        type: string
+      development-version:
+        description: Optional override; defaults to the next patch version with -SNAPSHOT
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release to Maven Central
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: maven-central
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ inputs.release-version }}
+      DEVELOPMENT_VERSION: ${{ inputs.development-version }}
+      GH_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN || github.token }}
+      MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+      MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
+      MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+      MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+          token: ${{ secrets.RELEASE_GITHUB_TOKEN || github.token }}
+
+      - name: Setup JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: sapmachine
+          java-version: 21
+          server-id: central
+          server-username-env-var: MAVEN_USERNAME
+          server-password-env-var: MAVEN_PASSWORD
+          mvn-server-repository-origins: |
+            central:https://central.sonatype.com
+
+      - name: Setup Maven
+        uses: stCarolas/setup-maven@d6af6abeda15e98926a57b5aa970a96bb37f97d1 # v5
+        with:
+          maven-version: 3.10.3
+
+      - name: Prepare release
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git --hostname github.com --force
+          version_args=()
+          [[ -z "$RELEASE_VERSION" ]] || version_args+=("-DreleaseVersion=$RELEASE_VERSION")
+          [[ -z "$DEVELOPMENT_VERSION" ]] || version_args+=("-DdevelopmentVersion=$DEVELOPMENT_VERSION")
+          mvn -B -ntp release:prepare \
+            "${version_args[@]}" \
+            -DpreparationProfiles=release \
+            -Darguments="-Dgpg.signer=bc -Dgpg.bestPractices=true"
+          echo "RELEASE_TAG=$(sed -n 's/^scm.tag=//p' release.properties)" >> "$GITHUB_ENV"
+
+      - name: Publish to Maven Central
+        run: |
+          mvn -B -ntp release:perform \
+            -Darguments="-Dgpg.signer=bc -Dgpg.bestPractices=true -DautoPublish=true -DwaitUntil=published"
+
+      - name: Create GitHub Release
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$RELEASE_TAG" \
+            --generate-notes

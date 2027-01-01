@@ -150,5 +150,157 @@ To commit a created site run the following command:
 
 `$ mvn site`
 
+## Release to Maven Central
+
+The manually triggered `.github/workflows/release.yml` workflow uses the Maven
+Release Plugin and Sonatype's native `central-publishing-maven-plugin`. It checks
+out `main`, sets up Java 21 and Maven 3.10.3, prepares and pushes the release,
+publishes to Maven Central, and creates a GitHub Release with generated notes.
+There are no custom release scripts or separate compatibility API transfer steps.
+
+Both artifacts are released together:
+
+| Artifact | Packaging |
+| --- | --- |
+| `de.ofterdinger.maven.plugins:github-maven-plugins-parent` | `pom` |
+| `de.ofterdinger.maven.plugins:site-maven-plugin` | `maven-plugin` |
+
+The `release` profile enables the native publishing extension and retains GPG
+signing, sources, and Javadoc generation. Unlike the parent POM, the plugin JAR
+must include sources and Javadoc JARs for Maven Central. Normal builds and
+snapshot publishing do not enable the release extension.
+
+### One-time GitHub setup
+
+1. Open the **repository's** Settings tab, not your personal account settings.
+   Create an environment named **`maven-central`** under **Environments → New
+   environment**. [Open the environment settings directly](https://github.com/ofterdinger/github-maven-plugins/settings/environments).
+   Configure required reviewers and restrict deployments to `main`. The workflow
+   references the environment but does not create its protection rules.
+2. Add the following environment secrets:
+
+   | Secret | Value |
+   | --- | --- |
+   | `OSSRH_USERNAME` | Central Portal token username |
+   | `OSSRH_TOKEN` | Central Portal token password |
+   | `MAVEN_GPG_PRIVATE_KEY` | Complete ASCII-armored private signing key |
+   | `MAVEN_GPG_PASSPHRASE` | Signing key passphrase |
+   | `RELEASE_GITHUB_TOKEN` (when needed) | Token for an approved identity allowed to push to protected `main` |
+
+   Generate Central credentials at <https://central.sonatype.com/usertoken>.
+   Use a Portal token, not legacy OSSRH credentials, and ensure its owner has
+   publishing rights for the namespace covering `de.ofterdinger.maven.plugins`.
+   Repository secrets under **Settings → Secrets and variables → Actions** also
+   work, but environment secrets with the same names take precedence.
+3. Ensure the release identity can push commits and tags under your repository
+   protection rules. The workflow uses `GITHUB_TOKEN` unless an optional
+   `RELEASE_GITHUB_TOKEN` is provided; `contents: write` does not bypass required
+   status checks.
+
+Secrets and environment settings are separate for this repository; adding the
+workflow does not copy them from another project. If the Settings tab is missing,
+you need repository administrator access. Environment availability for private
+repositories depends on your GitHub plan.
+
+### Export the signing key
+
+Use your existing GPG key, or create one with `gpg --full-generate-key`. For a new
+key, RSA 4096 bits with an expiration date and strong passphrase is suitable.
+List your keys and find the long hexadecimal fingerprint below the `sec` line:
+
+```bash
+gpg --list-secret-keys --keyid-format LONG --fingerprint
+```
+
+On macOS, replace `YOUR_FINGERPRINT` with that value and copy the private key
+directly to the clipboard:
+
+```bash
+gpg --armor --export-secret-keys YOUR_FINGERPRINT | pbcopy
+```
+
+Paste the complete value, including the `BEGIN/END PGP PRIVATE KEY BLOCK` lines,
+into `MAVEN_GPG_PRIVATE_KEY`. Store its passphrase as `MAVEN_GPG_PASSPHRASE`, then
+clear the clipboard and publish the corresponding public key for validation:
+
+```bash
+pbcopy </dev/null
+gpg --keyserver hkps://keyserver.ubuntu.com --send-keys YOUR_FINGERPRINT
+```
+
+Never commit or log the private key. Keep a secure backup. The workflow uses the
+Maven GPG Plugin's Bouncy Castle signer and passes secrets through environment
+variables, not command-line arguments.
+
+### Protected branches and the release token
+
+An error such as `GH006: Protected branch update failed` with required status
+checks means GitHub rejected the release commit, not that signing failed. Checks
+on the previous commit do not satisfy requirements on the newly created commit.
+
+If repository policy exempts administrators, use a token from an account that
+already has repository admin access. Create a **fine-grained personal access
+token** under your personal **Settings → Developer settings → Personal access
+tokens**, with:
+
+- **Resource owner:** `ofterdinger`.
+- **Repository access:** only `github-maven-plugins`.
+- **Permissions → Repository permissions → Contents:** **Read and write**. Use
+  **Add permissions** and search for **Contents** if it is not listed.
+
+This [prefilled token link](https://github.com/settings/personal-access-tokens/new?name=Maven%20Release&target_name=ofterdinger&contents=write)
+selects the owner and Contents write permission; verify the repository selection
+and expiration, generate the token, obtain organization approval if required,
+and store it as `RELEASE_GITHUB_TOKEN`.
+
+The permission does not grant admin access or bypass rights. If administrators
+must also satisfy the checks, use an explicitly approved release identity or a
+pull-request-based process instead. Keep required checks enabled.
+
+### Run a release
+
+1. Merge the intended changes into `main` and wait for CI to pass.
+2. Select **Actions → Release → Run workflow**, choosing branch `main`.
+3. Leave the version inputs empty to use Maven's defaults, or override either:
+   - Release version: POM version without `-SNAPSHOT`.
+   - Development version: the selected release's next patch with `-SNAPSHOT`.
+4. Approve the environment deployment when prompted.
+5. Check the Actions logs, Maven Central, and the GitHub Release.
+
+For a POM version of `0.1.7-SNAPSHOT`, the defaults are release `0.1.7`, tag
+`v0.1.7`, and next development version `0.1.8-SNAPSHOT`. Maven provides the version
+policy; the workflow reads `scm.tag` from `release.properties`, so `RELEASE_TAG`
+already includes `v`. The release version must be unused. Only one release job
+runs at a time, and a new request does not cancel an active release.
+
+The workflow runs Maven's standard signed `clean verify` during preparation and
+automatically publishes after Portal validation, waiting until publication
+finishes. It creates the GitHub Release only afterward. The default
+`GITHUB_TOKEN` generally does not trigger other push-based workflows for release
+commits or tags.
+
+If a run fails, inspect Git tags, `main`, and the Central Portal before retrying.
+Do not blindly repeat preparation after a tag has been pushed. If Central
+publication succeeded but GitHub Release creation failed, create only the GitHub
+Release for the existing tag; never republish an immutable Maven Central version.
+
+### Snapshot publishing
+
+Enable **SNAPSHOTs** for the namespace at
+<https://central.sonatype.com/publishing/namespaces>. The **Publish Snapshot**
+workflow runs for merged pull requests or a manual dispatch, using Maven Deploy
+Plugin and `https://central.sonatype.com/repository/maven-snapshots/`.
+
+Its Maven server ID is `central`, with an explicit credential origin of
+`https://central.sonatype.com`. Maven 3.10 otherwise associates `central` with its
+default download repository and can withhold credentials from the snapshot
+endpoint, causing HTTP `401`. Keep `OSSRH_USERNAME` and `OSSRH_TOKEN` available
+as repository secrets for the snapshot workflow; it does not use the release
+environment. Snapshot publishing requires no manual Portal publication step.
+
+See [native Maven publishing](https://central.sonatype.org/publish/publish-portal-maven/)
+and [snapshot publishing](https://central.sonatype.org/publish/publish-portal-snapshots/)
+for the Sonatype documentation.
+
 # License
 * [MIT License](http://www.opensource.org/licenses/mit-license.php)
